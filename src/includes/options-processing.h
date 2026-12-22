@@ -1,7 +1,12 @@
 #ifndef DINIT_OPTIONS_PROCESSING_H
 #define DINIT_OPTIONS_PROCESSING_H 1
 
+// Modified for the Dinit session-scope derivative (see NOTICE).
+#include <string>
 #include <vector>
+
+// Throws std::runtime_error for a missing or invalid session runtime.
+std::string session_control_path();
 
 #include <service-dir.h>
 
@@ -21,6 +26,8 @@ public:
     {
         service_dirs.push_back(specified_dir);
     }
+
+    bool has_specified_service_dirs() const { return !service_dirs.empty(); }
 
     // Build the set of service directory paths, as per configuration specified thus far. This might be a
     // single specified path, or a set of default paths.

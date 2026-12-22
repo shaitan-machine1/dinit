@@ -77,8 +77,11 @@ documentation or test suite).
 See [doc/COMPARISON](doc/COMPARISON) for a comparison of Dinit with similar
 software packages.
 
-Dinit is licensed under the Apache License, version 2.0. A copy of this
-license can be found in the [LICENSE](LICENSE) file.
+This Dinit session-scope derivative as a whole is distributed under the
+[GNU General Public License, version 3 only](COPYING). The upstream Dinit
+material retains its [Apache License, version 2.0](LICENSE); see
+[NOTICE](NOTICE) for scope and bundled material. This notice modifies the
+upstream README's licensing section for the derivative.
 
 This software was written by Davin McCall <davmac@davmac.org> with contributions
 from many others. See [CONTRIBUTORS](CONTRIBUTORS).

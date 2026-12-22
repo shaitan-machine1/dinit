@@ -1,0 +1,17 @@
+Dinit session-scope derivative
+==============================
+
+This distribution is based on Dinit v0.23.0, upstream commit
+1da9c8f19117f9d35faca5cf062adea6f150206f, by Davin McCall and contributors.
+See CONTRIBUTORS and LICENSE for upstream attribution and terms. This release
+adds a native login-session scope, an exit hook, a system default for the
+control client, and their documentation and tests.
+
+The derivative as a whole is distributed under GPL-3.0-only (COPYING).
+Unchanged upstream Dinit material, including its bundled dasynq headers and
+build support, retains the upstream Apache-2.0 license. The modified files
+identify that they were changed; the upstream material in them remains under
+its original terms. No separate upstream top-level NOTICE was supplied at
+this revision. The separate contrib/dinit-edit program retains the terms in
+contrib/dinit-edit/COPYING (WTFPL version 2) and is not installed by the Dinit
+base build. Externally linked libraries retain their own terms.

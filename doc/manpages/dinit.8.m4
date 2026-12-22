@@ -96,6 +96,20 @@ cannot be started.
 \fB\-u\fR, \fB\-\-user\fR
 Run as a user service manager.
 This is the opposite of `\fB\-\-system\fR', and is the default if not invoked as the root user.
+.\" Modified for the Dinit session-scope derivative (see NOTICE).
+.TP
+\fB\-\-session\fR
+Run one non-system manager in a login session. Use \fI$SESSION_RUNTIME_DIR/dinitctl\fR
+as the control socket; the runtime must be an existing absolute directory owned by the caller.
+Explicit service directories are required. Other scopes, system-manager options and explicit
+socket overrides are not permitted. A session manager never performs machine shutdown.
+.TP
+\fB\-\-on\-exit\fR \fIabsolute-executable\fR
+In session mode, run the executable directly, without arguments, after stopping the services
+and cleaning up the manager's socket, including on orderly startup failure after accepting
+this option. The command uses the daemon's original environment and only standard descriptors.
+There is no shell or PATH lookup. The hook has a five-second deadline; failure is reported,
+and an otherwise successful daemon exit becomes an error. A prior failure remains a failure.
 .TP
 \fB\-o\fR, \fB\-\-container\fR
 Run in \[lq]container mode\[rq], i.e. do not perform system management functions (such

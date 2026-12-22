@@ -102,14 +102,21 @@ Display brief help text and then exit.
 Display version and then exit.
 .TP
 \fB\-s\fR, \fB\-\-system\fR
-Control the system init process (this is the default when run as root).
+.\" Modified for the Dinit session-scope derivative (see NOTICE).
+Control the system manager (the default for all users).
 This option determines the default path to the control socket used to communicate with the \fBdinit\fR daemon
 process (it does not override the `\fB\-p\fR' option).
 .TP
 \fB\-u\fR, \fB\-\-user\fR
-Control the user service manager process (this is the default when not run as root).
+Control the user service manager process.
 This option determines the default path to the control socket used to communicate with the \fBdinit\fR daemon process
 (it does not override the `\fB\-p\fR' option).
+.TP
+\fB\-\-session\fR
+Control the login's manager at \fI$SESSION_RUNTIME_DIR/dinitctl\fR, under an existing
+absolute directory owned by the caller. No fallback to the user or system socket.
+This option ignores \fBDINIT_SOCKET_PATH\fR and \fBDINIT_CS_FD\fR and cannot be combined
+with other scopes, offline mode, explicit socket paths, or passed control descriptors.
 .TP
 \fB\-\-socket\-path\fR \fIsocket-path\fR, \fB\-p\fR \fIsocket-path\fR
 Specify the path to the socket used for communicating with the service manager daemon.

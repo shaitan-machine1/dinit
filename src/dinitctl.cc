@@ -1,3 +1,4 @@
+// Modified for the Dinit session-scope derivative (see NOTICE).
 #include <cstdio>
 #include <cstddef>
 #include <cstring>
@@ -121,7 +122,9 @@ int dinitctl_main(int argc, char **argv)
     std::string control_socket_str;
     const char *control_socket_path = nullptr;
     bool verbose = true;
-    bool user_dinit = (getuid() != 0);  // communicate with user daemon
+    bool user_dinit = false;  // bare dinitctl targets the system daemon for every UID
+    bool existing_scope = false;
+    bool session_scope = false;
     service_dir_opt service_dir_opts;
     bool offline = false;
     const char *env_file = nullptr;
@@ -165,10 +168,15 @@ int dinitctl_main(int argc, char **argv)
                 verbose = false;
             }
             else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
+                existing_scope = true;
                 user_dinit = false;
             }
             else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
+                existing_scope = true;
                 user_dinit = true;
+            }
+            else if (strcmp(argv[i], "--session") == 0) {
+                session_scope = true;
             }
             else if (strcmp(argv[i], "--pin") == 0) {
                 do_pin = true;
@@ -491,8 +499,9 @@ int dinitctl_main(int argc, char **argv)
           "\n"
           "General options:\n"
           "  --help           : show this help\n"
-          "  -s, --system     : control system daemon (default if run as root)\n"
+          "  -s, --system     : control system daemon (default)\n"
           "  -u, --user       : control user daemon\n"
+          "  --session        : control $SESSION_RUNTIME_DIR/dinitctl\n"
           "  --quiet          : suppress output (except errors)\n"
           "  --socket-path <path>, -p <path>\n"
           "                   : specify socket for communication with daemon\n"
@@ -516,6 +525,20 @@ int dinitctl_main(int argc, char **argv)
         return 1;
     }
     
+    if (session_scope) {
+        if (existing_scope || offline || use_passed_cfd || !control_socket_str.empty()) {
+            cerr << DINITCTL_APPNAME ": --session conflicts with other scopes, offline mode and control socket/FD overrides\n";
+            return 1;
+        }
+        try {
+            control_socket_str = session_control_path();
+        }
+        catch (const std::runtime_error &error) {
+            cerr << DINITCTL_APPNAME ": " << error.what() << '\n';
+            return 1;
+        }
+    }
+
     // SIG_LIST doesn't need a control socket connection so handle it specially.
     if (command == ctl_cmd::SIG_LIST) {
         return signal_list();

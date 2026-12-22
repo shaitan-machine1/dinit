@@ -1,13 +1,34 @@
+// Modified for the Dinit session-scope derivative (see NOTICE).
+#include <stdexcept>
 #include <vector>
 
 #include <cstring>
 #include <cstdlib>
 
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <pwd.h>
 #include <unistd.h>
 
 #include "options-processing.h"
+
+std::string session_control_path()
+{
+    const char *runtime = getenv("SESSION_RUNTIME_DIR");
+    struct stat st;
+    if (runtime == nullptr || runtime[0] != '/' || stat(runtime, &st) != 0
+            || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        throw std::runtime_error("SESSION_RUNTIME_DIR must name an existing absolute directory owned by the caller");
+    }
+    std::string path(runtime);
+    if (path.back() != '/') path += '/';
+    path += "dinitctl";
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) {
+        throw std::runtime_error("session control socket path is too long");
+    }
+    return path;
+}
 
 const char *service_dir_opt::user_home_path = nullptr;
 

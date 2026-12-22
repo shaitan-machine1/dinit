@@ -1,3 +1,5 @@
+// Modified for the Dinit session-scope derivative (see NOTICE).
+#include <chrono>
 #include <iostream>
 #include <fstream>
 #include <list>
@@ -10,12 +12,15 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <termios.h>
 #ifdef __linux__
+#include <dirent.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/klog.h>
 #include <sys/reboot.h>
 #endif
@@ -85,6 +90,9 @@ static bool auto_recovery = false;  // automatically run recovery service on boo
 
 static bool did_log_boot = false;
 static bool control_socket_open = false;
+static bool session_scope = false;
+static bool session_socket_bound = false;
+static struct stat session_socket_identity;
 bool external_log_open = false;
 int active_control_conns = 0;
 int socket_ready_fd = -1;
@@ -200,12 +208,128 @@ namespace {
     constexpr auto error_exec_dinit = literal("Error executing ") + dinit_exec + ": ";
 }
 
+// Session hooks run after the graph stops, with no access to supervisor FDs.
+static bool isolate_hook_fds() noexcept
+{
+#if defined(__linux__)
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return true;
+#endif
+    DIR *fds = opendir("/proc/self/fd");
+    if (fds == nullptr) return false;
+    const int scan = dirfd(fds);
+    int read_error;
+    for (;;) {
+        errno = 0;
+        const auto *entry = readdir(fds);
+        if (entry == nullptr) {
+            read_error = errno;
+            break;
+        }
+        char *end = nullptr;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (*end == '\0' && fd >= 3 && fd != scan) close(static_cast<int>(fd));
+    }
+    closedir(fds);
+    return read_error == 0;
+#elif defined(__FreeBSD__) || defined(__DragonFly__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    closefrom(3);
+    return true;
+#else
+    // Fail closed on systems without a supported descriptor sweep.
+    return false;
+#endif
+}
+
+extern char **environ;
+
+class session_exit_hook {
+    const char *path;
+    std::vector<std::string> startup_env;
+    std::vector<char *> env;
+
+    bool run() noexcept
+    {
+        pid_t pid = fork();
+        if (pid == -1) {
+            fprintf(stderr, "dinit: cannot fork --on-exit: %s\n", strerror(errno));
+            return false;
+        }
+        if (pid == 0) {
+            if (setpgid(0, 0) == 0 && isolate_hook_fds()) {
+                sigset_t empty;
+                sigemptyset(&empty);
+                sigprocmask(SIG_SETMASK, &empty, nullptr);
+                signal(SIGPIPE, SIG_DFL);
+                char *args[] = {const_cast<char *>(path), nullptr};
+                execve(path, args, env.data());
+            }
+            _exit(127);
+        }
+        // Also set it in the parent, closing the fork/setup window.
+        setpgid(pid, pid);
+        using clock = std::chrono::steady_clock;
+        auto deadline = clock::now() + std::chrono::seconds(5);
+        int status;
+        while (clock::now() < deadline) {
+            pid_t waited = waitpid(pid, &status, WNOHANG);
+            if (waited == pid) {
+                if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+                fprintf(stderr, "dinit: --on-exit failed (wait status %d)\n", status);
+                return false;
+            }
+            if (waited == -1 && errno != EINTR) {
+                fprintf(stderr, "dinit: cannot wait for --on-exit: %s\n", strerror(errno));
+                return false;
+            }
+            struct timespec pause {0, 20000000};
+            nanosleep(&pause, nullptr);
+        }
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        // Do not wait indefinitely for an uninterruptible child.
+        waitpid(pid, &status, WNOHANG);
+        fprintf(stderr, "dinit: --on-exit timed out after 5 seconds\n");
+        return false;
+    }
+
+public:
+    explicit session_exit_hook(const char *path) : path(path)
+    {
+        if (path != nullptr) {
+            for (auto entry = environ; *entry != nullptr; ++entry) startup_env.emplace_back(*entry);
+            for (auto &entry : startup_env) env.push_back(&entry[0]);
+            env.push_back(nullptr);
+        }
+    }
+
+    int finish(int status) noexcept
+    {
+        if (session_scope) close_control_socket();
+        if (path != nullptr) {
+            bool ok = run();
+            path = nullptr;
+            if (!ok && status == EXIT_SUCCESS) return EXIT_FAILURE;
+        }
+        return status;
+    }
+
+    ~session_exit_hook()
+    {
+        if (path != nullptr) finish(EXIT_FAILURE);
+        else if (session_scope) close_control_socket();
+    }
+};
+
 // Options handled in dinit_main
 struct options {
     const char *env_file = nullptr;
     bool control_socket_path_set = false;
     bool env_file_set = false;
     bool log_specified = false;
+    bool other_scope = false;
+    bool manager_opt = false;
+    const char *on_exit = nullptr;
 
     bool process_sys_args = false;
 
@@ -281,20 +405,36 @@ static int process_commandline_arg(char **argv, int argc, int &i, options &opts)
             }
         }
         else if (strcmp(argv[i], "--system") == 0 || strcmp(argv[i], "-s") == 0) {
+            opts.other_scope = true;
             am_system_init = true;
         }
         else if (strcmp(argv[i], "--system-mgr") == 0 || strcmp(argv[i], "-m") == 0) {
+            opts.manager_opt = true;
             am_system_mgr = true;
             opts.process_sys_args = false;
         }
         else if (strcmp(argv[i], "--user") == 0 || strcmp(argv[i], "-u") == 0) {
+            opts.other_scope = true;
             am_system_init = false;
         }
+        else if (strcmp(argv[i], "--session") == 0) {
+            session_scope = true;
+            opts.process_sys_args = false;
+        }
+        else if (strcmp(argv[i], "--on-exit") == 0) {
+            if (opts.on_exit != nullptr || ++i == argc || argv[i][0] != '/') {
+                cerr << "dinit: --on-exit requires one absolute executable path\n";
+                return 1;
+            }
+            opts.on_exit = argv[i];
+        }
         else if (strcmp(argv[i], "--container") == 0 || strcmp(argv[i], "-o") == 0) {
+            opts.manager_opt = true;
             am_system_mgr = false;
             opts.process_sys_args = false;
         }
         else if (strcmp(argv[i], "--auto-recovery") == 0 || strcmp(argv[i], "-r") == 0) {
+            opts.manager_opt = true;
             auto_recovery = true;
         }
         else if (strcmp(argv[i], "--socket-path") == 0 || strcmp(argv[i], "-p") == 0) {
@@ -395,6 +535,8 @@ static int process_commandline_arg(char **argv, int argc, int &i, options &opts)
                     " --system, -s                 run as the system service manager\n"
                     " --system-mgr, -m             run as system manager (perform shutdown etc)\n"
                     " --user, -u                   run as a user service manager\n"
+                    " --session                    run with $SESSION_RUNTIME_DIR/dinitctl\n"
+                    " --on-exit <absolute-path>    run a session cleanup executable on exit\n"
                     " --container, -o              run in container mode (do not manage system)\n"
                     " --auto-recovery, -r          auto-run recovery service on system manager boot failure\n"
                     " --socket-path <path>, -p <path>\n"
@@ -496,6 +638,27 @@ int dinit_main(int argc, char **argv)
             // error exit
             return 1;
         }
+    }
+
+    if ((session_scope && (opts.other_scope || opts.manager_opt || am_system_mgr
+            || control_socket_path_set || !service_dir_opts.has_specified_service_dirs()
+            || (socket_ready_fd >= 0 && socket_ready_fd <= 2)))
+            || (!session_scope && opts.on_exit != nullptr)) {
+        cerr << "dinit: --session requires explicit service directories and cannot be combined with other scopes, system-manager options or --socket-path; session readiness requires a descriptor above stderr; --on-exit requires --session\n";
+        return EXIT_FAILURE;
+    }
+    session_exit_hook hook(opts.on_exit);
+    if (session_scope) {
+        am_system_init = false;
+        try {
+            control_socket_str = session_control_path();
+        }
+        catch (const std::runtime_error &error) {
+            cerr << "dinit: " << error.what() << '\n';
+            return hook.finish(EXIT_FAILURE);
+        }
+        control_socket_path = control_socket_str.c_str();
+        control_socket_path_set = true;
     }
 
     if (am_system_mgr) {
@@ -609,7 +772,7 @@ int dinit_main(int argc, char **argv)
     // system init)
     if (!open_control_socket(!am_system_init)) {
         flush_log();
-        return EXIT_FAILURE;
+        return hook.finish(EXIT_FAILURE);
     }
     
 #ifdef __linux__
@@ -647,7 +810,7 @@ int dinit_main(int argc, char **argv)
         setup_external_log();
         if (!am_system_mgr && !external_log_open) {
             flush_log();
-            return EXIT_FAILURE;
+            return hook.finish(EXIT_FAILURE);
         }
     }
 
@@ -660,11 +823,12 @@ int dinit_main(int argc, char **argv)
                     strerror(err.get_errno()));
             if (!am_system_mgr) {
                 flush_log();
-                return EXIT_FAILURE;
+                return hook.finish(EXIT_FAILURE);
             }
         }
     }
 
+    bool start_error = false;
     for (auto svc : services_to_start) {
         try {
             services->start_service(svc);
@@ -674,25 +838,32 @@ int dinit_main(int argc, char **argv)
             // exit if user process).
         }
         catch (service_not_found &snf) {
+            start_error = true;
             log(loglevel_t::ERROR, snf.service_name, ": could not find service description.");
         }
         catch (service_description_exc &sde) {
+            start_error = true;
             log_service_load_failure(sde);
         }
         catch (service_load_exc &sle) {
+            start_error = true;
             log(loglevel_t::ERROR, sle.service_name, ": error loading: ", sle.exc_description);
         }
         catch (std::bad_alloc &badalloce) {
+            start_error = true;
             log(loglevel_t::ERROR, "Out of memory when trying to start service: ", svc, ".");
             break;
         }
+    }
+    if (session_scope && start_error) {
+        services->stop_all_services(shutdown_type_t::HALT);
     }
 
     // Notify readiness just before the event loop starts (and after services
     // are scheduled to start). If the socket is not ready yet (may be in case
     // of read-only file system), we will report it when it is.
-    control_socket_ready();
-    
+    if (!session_scope || !start_error) control_socket_ready();
+
     run_event_loop:
     
     // Process events until all services have terminated.
@@ -805,7 +976,7 @@ int dinit_main(int argc, char **argv)
             event_loop.run();
         }
     }
-    else if (shutdown_type == shutdown_type_t::REBOOT) {
+    else if (!session_scope && shutdown_type == shutdown_type_t::REBOOT) {
         // Non-system-process. If we got SIGINT, let's die due to it:
         sigset_t sigwait_set_int;
         sigemptyset(&sigwait_set_int);
@@ -814,7 +985,7 @@ int dinit_main(int argc, char **argv)
         sigprocmask(SIG_UNBLOCK, &sigwait_set_int, NULL);
     }
     
-    return EXIT_SUCCESS;
+    return hook.finish(session_scope && start_error ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
 // Get user confirmation before proceeding with restarting boot sequence.
@@ -979,6 +1150,7 @@ static bool open_control_socket(bool report_ro_failure) noexcept
             control_socket_io.deregister(event_loop);
             close(control_socket_io.get_watched_fd());
             control_socket_open = false; // now re-open below
+            session_socket_bound = false;
         }
     }
 
@@ -1012,7 +1184,6 @@ static bool open_control_socket(bool report_ro_failure) noexcept
             log(loglevel_t::ERROR, "Control socket is already active"
                     " (another instance already running?)");
 
-            close(connr);
             close(sockfd);
             free(name);
 
@@ -1039,6 +1210,16 @@ static bool open_control_socket(bool report_ro_failure) noexcept
         }
         
         free(name);
+
+        if (session_scope) {
+            if (lstat(saddrname, &session_socket_identity) != 0
+                    || !S_ISSOCK(session_socket_identity.st_mode)) {
+                log(loglevel_t::ERROR, "Cannot verify newly bound session control socket");
+                close(sockfd);
+                return false;
+            }
+            session_socket_bound = true;
+        }
 
         // No connections can be made until we listen, so it is fine to change the permissions now
         // (and anyway there is no way to atomically create the socket and set permissions):
@@ -1075,10 +1256,17 @@ static void close_control_socket() noexcept
         control_socket_io.deregister(event_loop);
         close(fd);
         
-        // Unlink the socket:
-        unlink(control_socket_path);
-
+        if (!session_scope) unlink(control_socket_path);
         control_socket_open = false;
+    }
+    if (session_socket_bound) {
+        struct stat st;
+        if (lstat(control_socket_path, &st) == 0 && S_ISSOCK(st.st_mode)
+                && st.st_dev == session_socket_identity.st_dev
+                && st.st_ino == session_socket_identity.st_ino) {
+            unlink(control_socket_path);
+        }
+        session_socket_bound = false;
     }
 }
 
